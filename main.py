@@ -1,6 +1,7 @@
 """Веб-АРМ формирования академических групп. FastAPI, SQLite, Gemini QQ-ассистент."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -9,9 +10,13 @@ import re
 import secrets
 import sqlite3
 import time
-from contextlib import contextmanager
+import urllib.error
+import urllib.request
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
+from uuid import uuid4
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -27,7 +32,20 @@ DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 SECRET = os.getenv("APP_SECRET", "local-demo-secret-change-before-deployment")
 COOKIE = "qq_school_session"
 PBKDF2_ROUNDS = 420_000
-app = FastAPI(title="QQ Академия — АРМ формирования академических групп", version="1.0.0", description="Система учёта студентов, преподавателей и академических групп. Входящие данные проверяются, доступ ограничен ролями.")
+
+@asynccontextmanager
+async def app_lifespan(_app):
+    worker = asyncio.create_task(one_c_outbox_worker())
+    try:
+        yield
+    finally:
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
+
+app = FastAPI(title="QQ Академия — АРМ формирования академических групп", version="1.1.0", description="Система учёта студентов, преподавателей и академических групп. Интеграция с 1С выполняется через очередь HTTP-событий.", lifespan=app_lifespan)
 app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 
 
@@ -60,12 +78,20 @@ def init_db():
         CREATE UNIQUE INDEX IF NOT EXISTS one_current_group_per_student ON group_memberships(student_id) WHERE ended_on IS NULL;
         CREATE TABLE IF NOT EXISTS curator_assignments(id INTEGER PRIMARY KEY, teacher_id INTEGER NOT NULL REFERENCES teachers(id), group_id INTEGER NOT NULL REFERENCES groups(id), assigned_on TEXT NOT NULL DEFAULT (date('now')), ended_on TEXT);
         CREATE UNIQUE INDEX IF NOT EXISTS one_curator_per_group ON curator_assignments(group_id) WHERE ended_on IS NULL;
-        CREATE TABLE IF NOT EXISTS transfer_requests(id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES students(id), from_group_id INTEGER REFERENCES groups(id), to_group_id INTEGER NOT NULL REFERENCES groups(id), reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'На рассмотрении', requested_on TEXT NOT NULL DEFAULT (date('now')), reviewed_by INTEGER REFERENCES users(id), reviewed_on TEXT);
+        CREATE TABLE IF NOT EXISTS transfer_requests(id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES students(id), from_group_id INTEGER REFERENCES groups(id), to_group_id INTEGER NOT NULL REFERENCES groups(id), reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'На рассмотрении', requested_on TEXT NOT NULL DEFAULT (date('now')), reviewed_by INTEGER REFERENCES users(id), reviewed_on TEXT, event_id TEXT, integration_status TEXT NOT NULL DEFAULT 'waiting_configuration', onec_request_id TEXT, onec_order_number TEXT, integration_error TEXT);
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','manager','teacher')), teacher_id INTEGER REFERENCES teachers(id), active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS audit_logs(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id), action TEXT NOT NULL, entity TEXT NOT NULL, entity_id INTEGER, detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS integration_outbox(id INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, last_error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, sent_at TEXT);
         """)
+        # Add the 1C integration columns when opening a database created by an earlier release.
+        transfer_columns={row["name"] for row in c.execute("PRAGMA table_info(transfer_requests)")}
+        for name, sql_type in (("event_id","TEXT"),("integration_status","TEXT NOT NULL DEFAULT 'waiting_configuration'"),("onec_request_id","TEXT"),("onec_order_number","TEXT"),("integration_error","TEXT")):
+            if name not in transfer_columns:
+                c.execute(f"ALTER TABLE transfer_requests ADD COLUMN {name} {sql_type}")
         # SQLite не допускает ссылку на ещё не созданную таблицу, но разрешает её разрешить после создания.
         c.execute("CREATE INDEX IF NOT EXISTS students_name_idx ON students(full_name)")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS transfer_event_id_idx ON transfer_requests(event_id) WHERE event_id IS NOT NULL")
+        c.execute("CREATE INDEX IF NOT EXISTS outbox_due_idx ON integration_outbox(status,next_attempt_at,id)")
         if c.execute("SELECT COUNT(*) FROM departments").fetchone()[0] == 0:
             seed(c)
 
@@ -152,6 +178,13 @@ class OneCBundle(BaseModel):
     groups: list[dict] = Field(default_factory=list)
     students: list[dict] = Field(default_factory=list)
     teachers: list[dict] = Field(default_factory=list)
+
+class OneCTransferCallback(BaseModel):
+    event_id: str = Field(min_length=8, max_length=100)
+    decision: str
+    onec_request_id: str = ""
+    order_number: str = ""
+    comment: str = ""
 
 
 def user_from_cookie(request: Request):
@@ -384,24 +417,152 @@ def transfers(user:Current,status:str=""):
     sql+=" ORDER BY tr.id DESC"
     with db() as c: return [dict(r) for r in c.execute(sql,args).fetchall()]
 
+def one_c_configured():
+    return bool(os.getenv("ONE_C_BASE_URL","").strip() and os.getenv("ONE_C_ACCESS_KEY","").strip())
+
+def utc_stamp(value=None):
+    value=value or datetime.now(timezone.utc)
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+class OneCRequestError(Exception):
+    def __init__(self, status_code, message):
+        self.status_code=status_code
+        super().__init__(message)
+
+def _post_transfer_to_onec(payload, event_id):
+    base=os.getenv("ONE_C_BASE_URL","").strip().rstrip("/")
+    if not base: raise RuntimeError("Не задан ONE_C_BASE_URL.")
+    url=base+"/hs/arm/v1/transfers"
+    request=urllib.request.Request(url,data=json.dumps(payload,ensure_ascii=False).encode("utf-8"),headers={"Content-Type":"application/json; charset=utf-8","Accept":"application/json","X-1C-Token":os.getenv("ONE_C_ACCESS_KEY","").strip(),"Idempotency-Key":event_id,"X-Correlation-ID":event_id},method="POST")
+    try:
+        with urllib.request.urlopen(request,timeout=12) as response:
+            raw=response.read(1_000_000).decode("utf-8",errors="replace")
+            return response.status,raw
+    except urllib.error.HTTPError as error:
+        raw=error.read(2000).decode("utf-8",errors="replace")
+        raise OneCRequestError(error.code,f"1С вернула HTTP {error.code}: {raw[:1000]}") from error
+
+async def dispatch_onec_event(event_id):
+    if not one_c_configured(): return
+    with db() as c:
+        event=c.execute("SELECT * FROM integration_outbox WHERE event_id=? AND status IN ('pending','retry') AND next_attempt_at<=?",(event_id,utc_stamp())).fetchone()
+        if not event: return
+        c.execute("UPDATE integration_outbox SET status='processing',attempts=attempts+1 WHERE id=? AND status IN ('pending','retry')",(event["id"],))
+        attempts=event["attempts"]+1
+        c.execute("UPDATE transfer_requests SET integration_status='sending',integration_error='' WHERE event_id=?",(event_id,))
+    try:
+        status,raw=await asyncio.to_thread(_post_transfer_to_onec,json.loads(event["payload"]),event_id)
+        if status not in (200,202): raise OneCRequestError(status,f"1С вернула неожиданный HTTP-код {status}.")
+        reply={}
+        if raw.strip():
+            try: reply=json.loads(raw)
+            except json.JSONDecodeError: reply={}
+        with db() as c:
+            c.execute("UPDATE integration_outbox SET status='sent',sent_at=?,last_error='' WHERE event_id=?",(utc_stamp(),event_id))
+            c.execute("UPDATE transfer_requests SET integration_status='pending_decision',onec_request_id=?,integration_error='' WHERE event_id=?",(str(reply.get("request_id", ""))[:100],event_id))
+        if reply.get("decision") in ("approved","rejected","pending"):
+            try:
+                apply_onec_transfer_result(OneCTransferCallback(event_id=event_id,decision=reply["decision"],onec_request_id=str(reply.get("request_id","")),order_number=str(reply.get("order_number","")),comment=str(reply.get("comment",""))))
+            except HTTPException as error:
+                with db() as c: c.execute("UPDATE integration_outbox SET last_error=? WHERE event_id=?",(error.detail[:1000],event_id))
+    except Exception as error:
+        permanent=isinstance(error,OneCRequestError) and 400<=error.status_code<500 and error.status_code!=429
+        retry=not permanent and attempts<8
+        delay=min(3600,30*(2**min(attempts-1,7)))
+        next_at=utc_stamp(datetime.now(timezone.utc)+timedelta(seconds=delay))
+        status="retry" if retry else "failed"
+        message=str(error)[:1000]
+        with db() as c:
+            c.execute("UPDATE integration_outbox SET status=?,next_attempt_at=?,last_error=? WHERE event_id=?",(status,next_at,message,event_id))
+            c.execute("UPDATE transfer_requests SET integration_status=?,integration_error=? WHERE event_id=?",("retrying" if retry else "failed",message,event_id))
+            c.execute("INSERT INTO audit_logs(user_id,action,entity,entity_id,detail) VALUES(NULL,'Не удалось отправить перевод в 1С','transfer', (SELECT entity_id FROM integration_outbox WHERE event_id=?),?)",(event_id,message[:300]))
+
+async def one_c_outbox_worker():
+    # Re-queue events interrupted by a server restart; the 1C idempotency key prevents duplicate documents.
+    with db() as c:
+        c.execute("UPDATE integration_outbox SET status='pending',next_attempt_at=? WHERE status='processing'",(utc_stamp(),))
+    while True:
+        try:
+            if one_c_configured():
+                with db() as c:
+                    due=[r[0] for r in c.execute("SELECT event_id FROM integration_outbox WHERE status IN ('pending','retry') AND next_attempt_at<=? ORDER BY id LIMIT 10",(utc_stamp(),)).fetchall()]
+                for event_id in due: await dispatch_onec_event(event_id)
+        except Exception:
+            # The persistent outbox remains the source of truth; a later cycle will retry.
+            pass
+        await asyncio.sleep(5)
+
+def apply_onec_transfer_result(result:OneCTransferCallback):
+    if result.decision not in ("pending","approved","rejected"):
+        raise HTTPException(422,"decision должен быть pending, approved или rejected.")
+    conflict=None
+    output=None
+    with db() as c:
+        tr=c.execute("SELECT * FROM transfer_requests WHERE event_id=?",(result.event_id,)).fetchone()
+        if not tr: raise HTTPException(404,"Событие перевода не найдено.")
+        if tr["status"] in ("Одобрено","Отклонено"):
+            wanted="Одобрено" if result.decision=="approved" else "Отклонено" if result.decision=="rejected" else tr["status"]
+            if tr["status"]!=wanted: raise HTTPException(409,"Для этого перевода уже сохранено другое решение.")
+            output={"event_id":result.event_id,"status":tr["status"],"duplicate":True}
+        else:
+            request_id=(result.onec_request_id or tr["onec_request_id"] or "")[:100]
+            order_number=(result.order_number or "")[:100]
+            if result.decision=="pending":
+                c.execute("UPDATE transfer_requests SET integration_status='pending_decision',onec_request_id=?,onec_order_number=?,integration_error=? WHERE id=?",(request_id,order_number,result.comment[:500],tr["id"]))
+                output={"event_id":result.event_id,"status":"pending_decision"}
+            elif result.decision=="approved":
+                current=c.execute("SELECT group_id FROM group_memberships WHERE student_id=? AND ended_on IS NULL",(tr["student_id"],)).fetchone()
+                actual_from=current[0] if current else None
+                if actual_from!=tr["from_group_id"]:
+                    c.execute("UPDATE transfer_requests SET integration_status='apply_conflict',integration_error='Состав студента изменился до ответа 1С.' WHERE id=?",(tr["id"],))
+                    conflict="Состав группы изменился после отправки заявки. Требуется сверка с 1С."
+                else:
+                    target=c.execute("SELECT capacity,program_id FROM groups WHERE id=? AND archived=0",(tr["to_group_id"],)).fetchone()
+                    student=c.execute("SELECT program_id FROM students WHERE id=? AND archived=0",(tr["student_id"],)).fetchone()
+                    count=c.execute("SELECT COUNT(*) FROM group_memberships WHERE group_id=? AND ended_on IS NULL",(tr["to_group_id"],)).fetchone()[0]
+                    if not target or not student or target["program_id"]!=student["program_id"] or count>=target["capacity"]:
+                        c.execute("UPDATE transfer_requests SET integration_status='apply_conflict',integration_error='Целевая группа недоступна, переполнена или имеет другую программу.' WHERE id=?",(tr["id"],))
+                        conflict="Ответ 1С получен, но локально применить перевод нельзя. Требуется сверка с 1С."
+                    else:
+                        if current: c.execute("UPDATE group_memberships SET ended_on=date('now') WHERE student_id=? AND ended_on IS NULL",(tr["student_id"],))
+                        c.execute("INSERT INTO group_memberships(student_id,group_id,note) VALUES(?,?,?)",(tr["student_id"],tr["to_group_id"],"Перевод подтверждён 1С: "+(order_number or request_id)))
+                        final_status="Одобрено"
+                        c.execute("UPDATE transfer_requests SET status=?,integration_status=?,onec_request_id=?,onec_order_number=?,integration_error=?,reviewed_on=date('now') WHERE id=?",(final_status,result.decision,request_id,order_number,result.comment[:500],tr["id"]))
+                        c.execute("INSERT INTO audit_logs(user_id,action,entity,entity_id,detail) VALUES(NULL,'Получено решение о переводе из 1С','transfer',?,?)",(tr["id"],final_status+" "+order_number))
+                        output={"event_id":result.event_id,"status":final_status}
+            else:
+                final_status="Отклонено"
+                c.execute("UPDATE transfer_requests SET status=?,integration_status=?,onec_request_id=?,onec_order_number=?,integration_error=?,reviewed_on=date('now') WHERE id=?",(final_status,result.decision,request_id,order_number,result.comment[:500],tr["id"]))
+                c.execute("INSERT INTO audit_logs(user_id,action,entity,entity_id,detail) VALUES(NULL,'Получено решение о переводе из 1С','transfer',?,?)",(tr["id"],final_status+" "+order_number))
+                output={"event_id":result.event_id,"status":final_status}
+    if conflict: raise HTTPException(409,conflict)
+    return output or {"event_id":result.event_id,"status":"unknown"}
+
 @app.post("/api/transfers",tags=["Переводы между группами"])
 def request_transfer(body:MoveBody,user:Current):
     manager(user)
+    event_id=str(uuid4())
     with db() as c:
         current=c.execute("SELECT group_id FROM group_memberships WHERE student_id=? AND ended_on IS NULL",(body.student_id,)).fetchone()
-        target=c.execute("SELECT program_id,capacity FROM groups WHERE id=? AND archived=0",(body.to_group_id,)).fetchone()
-        student=c.execute("SELECT program_id FROM students WHERE id=? AND archived=0",(body.student_id,)).fetchone()
+        target=c.execute("SELECT g.program_id,g.capacity,g.name AS group_name,p.code AS program_code FROM groups g JOIN programs p ON p.id=g.program_id WHERE g.id=? AND g.archived=0",(body.to_group_id,)).fetchone()
+        student=c.execute("SELECT s.program_id,s.student_no,s.full_name,s.email,p.code AS program_code FROM students s JOIN programs p ON p.id=s.program_id WHERE s.id=? AND s.archived=0",(body.student_id,)).fetchone()
         if not student or not target: raise HTTPException(404,"Студент или целевая группа не найдены.")
         if current and current[0]==body.to_group_id: raise HTTPException(409,"Студент уже в этой группе.")
         if student[0]!=target[0]: raise HTTPException(422,"Перевод между разными образовательными программами требует смены программы и здесь не поддерживается.")
         count=c.execute("SELECT COUNT(*) FROM group_memberships WHERE group_id=? AND ended_on IS NULL",(body.to_group_id,)).fetchone()[0]
         if count>=target["capacity"]: raise HTTPException(409,"В целевой группе нет свободных мест.")
-        cur=c.execute("INSERT INTO transfer_requests(student_id,from_group_id,to_group_id,reason) VALUES(?,?,?,?)",(body.student_id,current[0] if current else None,body.to_group_id,body.reason.strip())); rid=cur.lastrowid
-    audit(user,"Создана заявка на перевод","transfer",rid); return {"id":rid,"status":"На рассмотрении"}
+        from_group=c.execute("SELECT name FROM groups WHERE id=?",(current[0],)).fetchone() if current else None
+        sync_state="queued" if one_c_configured() else "waiting_configuration"
+        cur=c.execute("INSERT INTO transfer_requests(student_id,from_group_id,to_group_id,reason,integration_status,event_id) VALUES(?,?,?,?,?,?)",(body.student_id,current[0] if current else None,body.to_group_id,body.reason.strip(),sync_state,event_id)); rid=cur.lastrowid
+        payload={"schema_version":"1.0","event_id":event_id,"source_system":"QQAcademicGroups","event_type":"student_transfer.requested","transfer_id":rid,"student":{"student_no":student["student_no"],"program_code":student["program_code"]},"from_group":from_group["name"] if from_group else None,"to_group":{"name":target["group_name"],"program_code":target["program_code"]},"reason":body.reason.strip(),"requested_at":datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        c.execute("INSERT INTO integration_outbox(event_id,entity_type,entity_id,payload,status,next_attempt_at) VALUES(?,?,?,?, 'pending',?)",(event_id,"transfer",rid,json.dumps(payload,ensure_ascii=False),utc_stamp()))
+    audit(user,"Создана заявка на перевод","transfer",rid,event_id)
+    return {"id":rid,"event_id":event_id,"status":"На рассмотрении","integration_status":sync_state}
 
 @app.post("/api/transfers/{rid}/review",tags=["Переводы между группами"])
 def review_transfer(rid:int,body:ReviewBody,user:Current):
     manager(user)
+    if one_c_configured(): raise HTTPException(409,"Решение по переводу должно прийти из 1С. Изменение через сайт отключено при активной интеграции.")
     if body.decision not in ("Одобрено","Отклонено"): raise HTTPException(422,"Решение: «Одобрено» или «Отклонено».")
     with db() as c:
         tr=c.execute("SELECT * FROM transfer_requests WHERE id=?",(rid,)).fetchone()
@@ -413,7 +574,8 @@ def review_transfer(rid:int,body:ReviewBody,user:Current):
             if not group or count>=group["capacity"]: raise HTTPException(409,"В целевой группе больше нет места.")
             c.execute("UPDATE group_memberships SET ended_on=date('now') WHERE student_id=? AND ended_on IS NULL",(tr["student_id"],))
             c.execute("INSERT INTO group_memberships(student_id,group_id,note) VALUES(?,?,?)",(tr["student_id"],tr["to_group_id"],tr["reason"]))
-        c.execute("UPDATE transfer_requests SET status=?,reviewed_by=?,reviewed_on=date('now') WHERE id=?",(body.decision,user["id"],rid))
+        c.execute("UPDATE transfer_requests SET status=?,reviewed_by=?,reviewed_on=date('now'),integration_status='local_only' WHERE id=?",(body.decision,user["id"],rid))
+        c.execute("UPDATE integration_outbox SET status='cancelled' WHERE event_id=(SELECT event_id FROM transfer_requests WHERE id=?) AND status IN ('pending','retry')",(rid,))
     audit(user,"Обработана заявка на перевод","transfer",rid,body.decision); return {"id":rid,"status":body.decision}
 
 @app.get("/api/reports",tags=["Отчёты"])
@@ -448,6 +610,21 @@ def export_1c(user:Current):
     manager(user)
     return JSONResponse(get_1c_bundle(),headers={"Content-Disposition":"attachment; filename=qq_academy_1c_exchange.json"})
 
+@app.get("/api/1c/module",tags=["Обмен с 1С"])
+def download_1c_module(user:Current):
+    manager(user)
+    return FileResponse(BASE/"1c"/"QQAcademy_1C_Exchange_Test.bsl",media_type="text/plain",filename="QQAcademy_1C_Exchange_Test.bsl")
+
+@app.get("/api/1c/http-template",tags=["Обмен с 1С"])
+def download_1c_http_template(user:Current):
+    manager(user)
+    return FileResponse(BASE/"1c"/"QQAcademy_1C_HTTP_Service_Template.bsl",media_type="text/plain",filename="QQAcademy_1C_HTTP_Service_Template.bsl")
+
+@app.get("/api/1c/template",tags=["Обмен с 1С"])
+def download_1c_template(user:Current):
+    manager(user)
+    return FileResponse(BASE/"samples"/"1c-exchange.example.json",media_type="application/json",filename="1c-exchange.example.json")
+
 @app.post("/api/1c/import",tags=["Обмен с 1С"])
 def import_1c(bundle:OneCBundle,user:Current):
     manager(user)
@@ -460,6 +637,29 @@ def require_1c_token(token: str | None):
     if not expected: raise HTTPException(503,"Обмен 1С API выключен: задайте ONE_C_ACCESS_KEY в .env.")
     if not token or not hmac.compare_digest(token,expected): raise HTTPException(401,"Неверный ключ обмена 1С.")
 
+@app.get("/api/1c/status",tags=["Обмен с 1С"])
+def one_c_status(user:Current):
+    manager(user)
+    with db() as c:
+        counts={r["status"]:r["n"] for r in c.execute("SELECT status,COUNT(*) AS n FROM integration_outbox GROUP BY status")}
+        pending=c.execute("SELECT COUNT(*) FROM transfer_requests WHERE integration_status IN ('waiting_configuration','queued','sending','pending_decision','retrying','failed','apply_conflict')").fetchone()[0]
+    return {"configured":one_c_configured(),"endpoint_configured":bool(os.getenv("ONE_C_BASE_URL","")),"token_configured":bool(os.getenv("ONE_C_ACCESS_KEY","")),"outbox":counts,"open_transfers":pending}
+
+@app.post("/api/transfers/{rid}/retry-1c",tags=["Переводы между группами"])
+def retry_transfer_to_onec(rid:int,user:Current):
+    manager(user)
+    if not one_c_configured(): raise HTTPException(503,"Сначала задайте ONE_C_BASE_URL и ONE_C_ACCESS_KEY в .env и перезапустите сайт.")
+    with db() as c:
+        tr=c.execute("SELECT event_id,status FROM transfer_requests WHERE id=?",(rid,)).fetchone()
+        if not tr: raise HTTPException(404,"Заявка не найдена.")
+        if not tr["event_id"]: raise HTTPException(409,"Для этой старой заявки нет события интеграции. Создайте новую заявку.")
+        if tr["status"] in ("Одобрено","Отклонено"): raise HTTPException(409,"Заявка уже завершена.")
+        event=c.execute("SELECT id FROM integration_outbox WHERE event_id=?",(tr["event_id"],)).fetchone()
+        if not event: raise HTTPException(404,"Событие интеграции не найдено.")
+        c.execute("UPDATE integration_outbox SET status='pending',next_attempt_at=?,last_error='' WHERE event_id=?",(utc_stamp(),tr["event_id"]))
+        c.execute("UPDATE transfer_requests SET integration_status='queued',integration_error='' WHERE id=?",(rid,))
+    return {"id":rid,"status":"queued"}
+
 @app.get("/api/1c/exchange/export",tags=["Обмен с 1С"])
 def exchange_export_1c(one_c_token:str|None=Header(default=None,alias="X-1C-Token")):
     require_1c_token(one_c_token)
@@ -471,6 +671,11 @@ def exchange_import_1c(bundle:OneCBundle,one_c_token:str|None=Header(default=Non
     result=do_1c_import(bundle)
     with db() as c: c.execute("INSERT INTO audit_logs(user_id,action,entity,detail) VALUES(NULL,'Обмен с 1С','1c',?)",(str(result["imported"]),))
     return result
+
+@app.post("/api/1c/callback/transfer-result",tags=["Обмен с 1С"])
+def one_c_transfer_callback(result:OneCTransferCallback,one_c_token:str|None=Header(default=None,alias="X-1C-Token")):
+    require_1c_token(one_c_token)
+    return apply_onec_transfer_result(result)
 
 def assistant_reply(message:str,user:dict):
     """QQ chat: Gemini function calls reuse AgentService's Google GenAI pattern."""
