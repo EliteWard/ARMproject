@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7f8fc"><title>QQ Академия — учебный офис</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <section id="loginScreen" class="login-screen">
+    <div class="login-art"><div class="art-grid"></div><div class="orbit orbit-a"></div><div class="orbit orbit-b"></div><div class="login-brand"><div class="brand-mark">Q</div><span>QQ Академия</span></div><div class="art-copy"><span class="eyebrow light">УЧЕБНЫЙ ОФИС • 2026/27</span><h1>Структура обучения,<br>которая работает.</h1><p>Группы, состав, кураторы и переводы — в одном рабочем пространстве.</p><div class="art-foot"><span>Академические группы</span><span>● Система готова</span></div></div></div>
+    <div class="login-side"><form id="loginForm" class="login-form"><div class="login-overline">АРМ СПЕЦИАЛИСТА</div><h2>С возвращением</h2><p>Войдите в QQ Академию, чтобы продолжить работу.</p><label for="emailInput">Электронная почта</label><input id="emailInput" type="email" autocomplete="username" placeholder="name@school.edu" required><label for="passwordInput">Пароль</label><input id="passwordInput" type="password" autocomplete="current-password" placeholder="Введите пароль" required><button class="button primary wide" type="submit">Войти в систему <span>→</span></button><div id="loginError" class="form-error"></div><div class="demo-box"><span class="demo-icon">✦</span><div><b>Демо-доступ</b><p>admin@school.local <span>·</span> demo1234</p></div></div><div class="login-legal">Продолжая, вы подтверждаете доступ к учебным данным организации.</div></form></div>
+  </section>
+  <div id="appShell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand"><div class="brand-mark">Q</div><div><b>qq академия</b><span>Учебный офис</span></div><button class="sidebar-toggle" title="Свернуть меню">‹</button></div>
+      <div class="workspace-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
+      <nav id="nav">
+        <button class="nav-item active" data-page="overview"><span class="nav-icon">◫</span>Обзор</button>
+        <button class="nav-item" data-page="groups"><span class="nav-icon">▦</span>Академические группы<span class="nav-count" id="navGroups">—</span></button>
+        <button class="nav-item" data-page="students"><span class="nav-icon">♙</span>Студенты</button>
+        <button class="nav-item" data-page="teachers"><span class="nav-icon">♧</span>Преподаватели</button>
+        <button class="nav-item" data-page="transfers"><span class="nav-icon">⇄</span>Переводы<span class="nav-count warm" id="navTransfers">0</span></button>
+        <button class="nav-item" data-page="one_c"><span class="nav-icon">↔</span>Обмен с 1С</button>
+        <div class="nav-divider"></div>
+        <div class="workspace-label">АНАЛИТИКА</div>
+        <button class="nav-item" data-page="reports"><span class="nav-icon">▤</span>Отчёты</button>
+        <button class="nav-item" data-page="assistant"><span class="nav-icon ai-nav">✳</span>QQ-Ассистент<span class="online-dot"></span></button>
+      </nav>
+      <div class="sidebar-bottom"><div class="help-card"><div class="help-spark">✦</div><b>Нужна помощь?</b><p>Спросите QQ про группы, студентов или настройки.</p><button data-page="assistant">Открыть чат <span>↗</span></button></div><button class="profile" id="profileButton"><div class="avatar" id="userInitials">А</div><div class="profile-meta"><b id="userName">Администратор</b><span id="userRole">Администратор</span></div><span class="profile-more">•••</span></button></div>
+    </aside>
+    <main class="main-area">
+      <header class="topbar"><div class="breadcrumbs"><span>Рабочее пространство</span><b>/</b><strong id="breadcrumbCurrent">Обзор</strong></div><div class="top-actions"><span class="today-chip"><span>◷</span><span id="todayDate"></span></span><button class="icon-button" id="topChat" aria-label="Открыть чат">✳<i></i></button><div class="top-avatar" id="topAvatar">А</div></div></header>
+      <div id="pageRoot" class="page-root"></div>
+    </main>
+  </div>
+  <dialog id="recordDialog" class="record-dialog"><form id="recordForm" method="dialog"><div class="dialog-head"><div><span class="eyebrow" id="dialogEyebrow">НОВАЯ ЗАПИСЬ</span><h2 id="dialogTitle">Добавить</h2></div><button class="icon-button close-dialog" value="cancel" aria-label="Закрыть">×</button></div><div id="dialogFields" class="dialog-fields"></div><div id="dialogError" class="form-error"></div><div class="dialog-actions"><button class="button ghost" value="cancel">Отмена</button><button class="button primary" id="dialogSubmit" value="submit">Сохранить <span>→</span></button></div></form></dialog>
+  <div id="toast" class="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
